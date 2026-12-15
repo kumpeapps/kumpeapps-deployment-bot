@@ -7,6 +7,7 @@ import { cleanupRepository } from "../services/repository-cleanup.js";
 import { branchFromRef, matchesDeployRules, getDeployLabels, matchesReleaseRules } from "../services/deploy-rules.js";
 import { syncRepositoryDeploymentConfigs } from "../services/github-config-sync.js";
 import { DeploymentConfigSchema } from "../schemas/deployment-config.js";
+import { commitShaFromIssueBody, isConfiguredBotAdmin, resolveReleaseCommitSha } from "../services/github-status.js";
 import {
   markInstallationInactive,
   upsertInstallation,
@@ -882,6 +883,7 @@ export async function registerWebhookRoutes(
     } else {
       commands.push("- `/bot reinitialize` - Reinitialize repository (cleans up Nebula clients and regenerates configuration)");
       commands.push("- `/bot redeploy [environment]` - Redeploy to all or specific environment (dev, stage, prod)");
+      commands.push("- `/bot redeploy-skip-workflows [environment]` - Admin only. Redeploy without waiting for workflows");
       commands.push("- `/bot uninitialize` - Remove bot configuration and clean up resources");
       
       if (hasVms) {
@@ -1190,6 +1192,136 @@ Reply to this issue with a command to get started!`;
               repositoryName: name,
               issueNumber,
               body: `❌ Failed to process redeploy command. Please check logs or try again.`
+            });
+          }
+          break;
+
+        case 'redeploy-skip-workflows':
+          if (!isInitialized) {
+            await addGitHubComment({
+              repositoryOwner: owner,
+              repositoryName: name,
+              issueNumber,
+              body: "❌ Repository not initialized. Use `/bot initialize` first."
+            });
+            return;
+          }
+
+          if (!isConfiguredBotAdmin(commentAuthor, appConfig.ADMIN_GITHUB_USERNAME)) {
+            await addGitHubComment({
+              repositoryOwner: owner,
+              repositoryName: name,
+              issueNumber,
+              body: `❌ @${commentAuthor} Only the configured bot admin can use \`/bot redeploy-skip-workflows\`.`
+            });
+            return;
+          }
+
+          if (arg && arg !== "dev" && arg !== "stage" && arg !== "prod") {
+            await addGitHubComment({
+              repositoryOwner: owner,
+              repositoryName: name,
+              issueNumber,
+              body: "❌ Usage: `/bot redeploy-skip-workflows` or `/bot redeploy-skip-workflows dev|stage|prod`"
+            });
+            return;
+          }
+
+          try {
+            const targetEnvironment = arg as "dev" | "stage" | "prod" | undefined;
+            const issueCommitSha = commitShaFromIssueBody(
+              typeof payload.issue.body === "string" ? payload.issue.body : null
+            );
+            let commitSha = issueCommitSha;
+            let commitSource = "the commit recorded on this issue";
+
+            if (!commitSha) {
+              const token = await getGitHubToken(owner, name);
+              const repoResponse = await fetch(`https://api.github.com/repos/${owner}/${name}`, {
+                headers: {
+                  Authorization: `Bearer ${token}`,
+                  Accept: "application/vnd.github+json"
+                }
+              });
+              if (!repoResponse.ok) {
+                throw new Error(`Failed to fetch repository details: ${repoResponse.status}`);
+              }
+              const repoData = (await repoResponse.json()) as { default_branch: string };
+              const commitResponse = await fetch(
+                `https://api.github.com/repos/${owner}/${name}/commits/${repoData.default_branch}`,
+                {
+                  headers: {
+                    Authorization: `Bearer ${token}`,
+                    Accept: "application/vnd.github+json"
+                  }
+                }
+              );
+              if (!commitResponse.ok) {
+                throw new Error(`Failed to fetch latest commit: ${commitResponse.status}`);
+              }
+              const commitData = (await commitResponse.json()) as { sha: string };
+              commitSha = commitData.sha;
+              commitSource = `\`${repoData.default_branch}\``;
+            }
+
+            const deploymentConfigs = await prisma.deploymentConfig.findMany({
+              where: {
+                repositoryId: repository.id,
+                ...(targetEnvironment ? { environment: targetEnvironment } : {})
+              }
+            });
+
+            if (deploymentConfigs.length === 0) {
+              const envMsg = targetEnvironment ? ` for **${targetEnvironment}**` : "";
+              await addGitHubComment({
+                repositoryOwner: owner,
+                repositoryName: name,
+                issueNumber,
+                body: `❌ @${commentAuthor} No deployment configurations found${envMsg}.`
+              });
+              return;
+            }
+
+            const queuedJobs = [];
+            for (const config of deploymentConfigs) {
+              const { jobId } = await enqueueDeploymentJob({
+                label: `${owner}/${name}:${config.environment}:${config.configPath}`,
+                payload: {
+                  repositoryOwner: owner,
+                  repositoryName: name,
+                  environment: config.environment as "dev" | "stage" | "prod",
+                  commitSha,
+                  triggeredBy: commentAuthor,
+                  caddyHost: appConfig.AUTO_DEPLOY_CADDY_HOST,
+                  configPath: config.configPath,
+                  config: config.parsedJson as any,
+                  dryRun: false,
+                  skipWorkflowChecks: true
+                }
+              });
+              queuedJobs.push({ environment: config.environment, jobId });
+            }
+
+            const jobList = queuedJobs.map((job) => `- **${job.environment}**: Job #${job.jobId}`).join("\n");
+            const envSuffix = targetEnvironment ? ` to **${targetEnvironment}**` : " to all environments";
+            await addGitHubComment({
+              repositoryOwner: owner,
+              repositoryName: name,
+              issueNumber,
+              body:
+                `✅ **Redeploy triggered without waiting for workflows${envSuffix}**\n\n` +
+                `@${commentAuthor} queued commit \`${commitSha.slice(0, 7)}\` from ${commitSource}:\n\n${jobList}`
+            });
+          } catch (error) {
+            app.log.error(
+              { error, repositoryFullName, issueNumber },
+              "Failed to process /bot redeploy-skip-workflows command"
+            );
+            await addGitHubComment({
+              repositoryOwner: owner,
+              repositoryName: name,
+              issueNumber,
+              body: "❌ Failed to queue the deployment. Please check logs or try again."
             });
           }
           break;
@@ -1778,18 +1910,33 @@ Reply to this issue with a command to get started!`;
     const fullName = payload.repository.full_name;
     const [owner, name] = fullName.split("/");
     const releaseTag = payload.release.tag_name;
-    const releaseCommitSha = payload.release.target_commitish;
     const isPrerelease = payload.release.prerelease === true;
-
-    app.log.info(
-      { fullName, releaseTag, isPrerelease, commitSha: releaseCommitSha },
-      "Processing release.published event"
-    );
 
     if (!owner || !name) {
       app.log.warn({ fullName }, "Skipping release-based deploy due to malformed repository full name");
       return;
     }
+
+    let releaseCommitSha: string;
+    try {
+      releaseCommitSha = await resolveReleaseCommitSha({
+        repositoryOwner: owner,
+        repositoryName: name,
+        tagName: releaseTag,
+        targetCommitish: String(payload.release.target_commitish ?? "")
+      });
+    } catch (error) {
+      app.log.error(
+        { error, fullName, releaseTag, targetCommitish: payload.release.target_commitish },
+        "Unable to resolve release commit SHA; skipping release-based deploy"
+      );
+      return;
+    }
+
+    app.log.info(
+      { fullName, releaseTag, isPrerelease, commitSha: releaseCommitSha },
+      "Processing release.published event"
+    );
 
     const repository = await prisma.repository.findUnique({
       where: {

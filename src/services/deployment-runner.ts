@@ -67,6 +67,8 @@ export type ExecuteDeploymentInput = {
   dryRunOnlyGuard: boolean;
   /** Set by the queue on re-runs after pending_workflows; used to enforce overall timeout. */
   workflowCheckStartedAt?: Date;
+  /** Admin override: deploy even if workflow runs are still reported pending. */
+  skipWorkflowChecks?: boolean;
 };
 
 type ResolvedRegistryAuth = {
@@ -611,6 +613,10 @@ export async function executeDeployment(input: ExecuteDeploymentInput): Promise<
       deployment.id,
       "github.check_workflows",
       async () => {
+        if (input.skipWorkflowChecks) {
+          return { totalRuns: 0, successful: 0, failed: 0, skipped: true as const };
+        }
+
         const requireWorkflows = input.config.workflow_checks?.require;
         const result = await checkWorkflowsOnce({
           repositoryOwner: input.repositoryOwner,
@@ -642,7 +648,10 @@ export async function executeDeployment(input: ExecuteDeploymentInput): Promise<
         // complete
         return { totalRuns: result.totalRuns, successful: result.successful, failed: result.failed };
       },
-      (result) => `Workflows complete: ${result.successful} successful, ${result.failed} failed`
+      (result) =>
+        "skipped" in result && result.skipped
+          ? "Workflow checks skipped by admin override"
+          : `Workflows complete: ${result.successful} successful, ${result.failed} failed`
     );
 
     // Resolve secrets after workflows complete — workflows may have synced them

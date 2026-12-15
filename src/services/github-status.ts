@@ -614,14 +614,156 @@ export type WorkflowCheckResult =
   | { status: "disabled" }
   | { status: "no_runs" };
 
+type WorkflowRunRecord = {
+  id: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  created_at: string;
+  head_sha?: string;
+  event?: string;
+};
+
+/**
+ * GitHub's `head_sha` (and other) filters are a search index that can omit a
+ * finished push or release run. Keep those filtered results, and also read the
+ * latest unfiltered pages, then match `head_sha` locally.
+ */
+function runsForCommit(pages: Array<WorkflowRunRecord[] | undefined>, commitSha: string): WorkflowRunRecord[] {
+  const wanted = commitSha.toLowerCase();
+  const byId = new Map<number, WorkflowRunRecord>();
+  for (const page of pages) {
+    for (const run of page ?? []) {
+      if ((run.head_sha ?? "").toLowerCase() === wanted) {
+        byId.set(run.id, run);
+      }
+    }
+  }
+  return [...byId.values()];
+}
+
+/** Prefer the newest push/release/dispatch run over a pull_request run on the same commit. */
+function preferredRun(runs: WorkflowRunRecord[]): WorkflowRunRecord | undefined {
+  const branchRuns = runs.filter((run) => run.event !== "pull_request");
+  const pool = branchRuns.length > 0 ? branchRuns : runs;
+  return [...pool].sort(
+    (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+  )[0];
+}
+
+function judgeWorkflowRuns(
+  runs: WorkflowRunRecord[],
+  requireWorkflows: string[],
+  commitSha: string
+): WorkflowCheckResult {
+  const names =
+    requireWorkflows.length > 0 ? requireWorkflows : [...new Set(runs.map((run) => run.name))];
+  const notStarted: string[] = [];
+  const inProgressNames: string[] = [];
+  const failedNames: string[] = [];
+  let successCount = 0;
+
+  for (const workflowName of names) {
+    const latest = preferredRun(runs.filter((run) => run.name === workflowName));
+    if (!latest) {
+      if (requireWorkflows.length > 0) {
+        notStarted.push(workflowName);
+      }
+      continue;
+    }
+
+    if (latest.status !== "completed") {
+      inProgressNames.push(workflowName);
+    } else if (latest.conclusion === "success" || latest.conclusion === "skipped") {
+      successCount += 1;
+    } else {
+      failedNames.push(workflowName);
+    }
+  }
+
+  console.log(
+    `[GitHub Workflows] Runs for ${commitSha.slice(0, 7)}: ` +
+      `${successCount} success, ${failedNames.length} failed, ${inProgressNames.length} in progress, ${notStarted.length} not started` +
+      (requireWorkflows.length > 0 ? ` [required: ${requireWorkflows.join(", ")}]` : "")
+  );
+
+  if (notStarted.length > 0) {
+    const allPending = [...notStarted, ...inProgressNames];
+    console.log(`[GitHub Workflows] Not yet started: ${notStarted.join(", ")}`);
+    return {
+      status: "pending",
+      totalRuns: runs.length,
+      inProgress: allPending.length,
+      inProgressNames: allPending
+    };
+  }
+
+  if (failedNames.length > 0) {
+    return { status: "failed", totalRuns: names.length, failedNames };
+  }
+
+  if (inProgressNames.length > 0) {
+    return {
+      status: "pending",
+      totalRuns: names.length,
+      inProgress: inProgressNames.length,
+      inProgressNames
+    };
+  }
+
+  return { status: "complete", totalRuns: names.length, successful: successCount, failed: 0 };
+}
+
+async function loadWorkflowRunsForCommit(input: {
+  repositoryOwner: string;
+  repositoryName: string;
+  commitSha: string;
+  requireWorkflows: string[];
+}): Promise<WorkflowRunRecord[] | null> {
+  const base = `/repos/${encodeURIComponent(input.repositoryOwner)}/${encodeURIComponent(input.repositoryName)}/actions/runs`;
+  const [filtered, recent] = await Promise.all([
+    githubGet<{ workflow_runs?: WorkflowRunRecord[] }>(
+      `${base}?head_sha=${encodeURIComponent(input.commitSha)}&per_page=100`,
+      input.repositoryOwner,
+      input.repositoryName
+    ),
+    githubGet<{ workflow_runs?: WorkflowRunRecord[] }>(
+      `${base}?per_page=100`,
+      input.repositoryOwner,
+      input.repositoryName
+    )
+  ]);
+
+  if (!filtered && !recent) {
+    return null;
+  }
+
+  let merged = runsForCommit([filtered?.workflow_runs, recent?.workflow_runs], input.commitSha);
+  const missingRequired =
+    input.requireWorkflows.length > 0 &&
+    input.requireWorkflows.some((name) => !merged.some((run) => run.name === name));
+  if (missingRequired || merged.length === 0) {
+    const older = await githubGet<{ workflow_runs?: WorkflowRunRecord[] }>(
+      `${base}?per_page=100&page=2`,
+      input.repositoryOwner,
+      input.repositoryName
+    );
+    if (older) {
+      merged = runsForCommit([merged, older.workflow_runs], input.commitSha);
+    }
+  }
+
+  return merged;
+}
+
 /**
  * Performs a **single** check of the GitHub Actions workflow status for a commit.
  * Returns a result object — callers decide whether to retry later.
  *
- * @param requireWorkflows - When provided, the workflow runs API is queried and only runs
- *   whose **workflow name** (the `name:` field in the YAML) appear in this list are considered.
- *   All other runs are ignored. Leave empty/undefined to check all non-deployment-bot
- *   check-runs (original behaviour).
+ * @param requireWorkflows - When provided, only runs whose **workflow name**
+ *   (the `name:` field in the YAML) appear in this list are considered.
+ *   Leave empty/undefined to check every Actions run for the commit, falling
+ *   back to non-deployment-bot check-runs when no Actions runs are visible yet.
  */
 export async function checkWorkflowsOnce(input: {
   repositoryOwner: string;
@@ -633,17 +775,20 @@ export async function checkWorkflowsOnce(input: {
     return { status: "disabled" };
   }
 
-  // When specific workflow names are required, use the workflow runs API so we can
-  // match by workflow name (e.g. "Publish Containers to GHCR") rather than individual
-  // job/check-run names (e.g. "Publish backend image"). This also correctly handles
-  // re-runs by checking only the most recent run for each workflow name.
-  if (input.requireWorkflows && input.requireWorkflows.length > 0) {
-    return checkRequiredWorkflowRuns(
-      input.repositoryOwner,
-      input.repositoryName,
-      input.commitSha,
-      input.requireWorkflows
-    );
+  const requireWorkflows = (input.requireWorkflows ?? []).filter((name) => name.length > 0);
+  const runs = await loadWorkflowRunsForCommit({
+    repositoryOwner: input.repositoryOwner,
+    repositoryName: input.repositoryName,
+    commitSha: input.commitSha,
+    requireWorkflows
+  });
+
+  if (runs === null) {
+    throw new Error("Failed to fetch workflow runs from GitHub API");
+  }
+
+  if (requireWorkflows.length > 0 || runs.length > 0) {
+    return judgeWorkflowRuns(runs, requireWorkflows, input.commitSha);
   }
 
   const path = `/repos/${encodeURIComponent(input.repositoryOwner)}/${encodeURIComponent(input.repositoryName)}/commits/${input.commitSha}/check-runs`;
@@ -698,95 +843,93 @@ export async function checkWorkflowsOnce(input: {
   return { status: "complete", totalRuns, successful: successful.length, failed: 0 };
 }
 
-/**
- * Checks required workflow runs by name using the Actions runs API.
- * Matches against the workflow `name:` field (e.g. "Publish Containers to GHCR"),
- * not individual job/check-run names. For re-runs, only the most recent run for
- * each workflow name is considered.
- */
-async function checkRequiredWorkflowRuns(
+const FULL_COMMIT_SHA = /^[0-9a-f]{40}$/i;
+
+export function commitShaFromIssueBody(body: string | null | undefined): string | null {
+  if (!body) {
+    return null;
+  }
+  const match = body.match(/<!-- commit-sha:([0-9a-f]{40}) -->/i);
+  return match ? match[1].toLowerCase() : null;
+}
+
+export function isConfiguredBotAdmin(username: string, configuredAdmin: string): boolean {
+  const admin = configuredAdmin.trim().toLowerCase();
+  return admin.length > 0 && username.trim().toLowerCase() === admin;
+}
+
+export function deploymentErrorCommandHints(errorMessage: string, environment: string): string {
+  const lines = [
+    "- `/redeploy` - Redeploy the latest commit on the default branch",
+    "- `/redeploy-dev` - Redeploy to dev environment only",
+    "- `/redeploy-stage` - Redeploy to stage environment only",
+    "- `/redeploy-prod` - Redeploy to prod environment only"
+  ];
+
+  if (errorMessage.includes("Workflow check timed out")) {
+    lines.push(
+      `- \`/bot redeploy-skip-workflows ${environment}\` - Bot admin only. Redeploy the commit in this issue without waiting for workflows.`
+    );
+  }
+
+  return (
+    `<details>\n<summary>💡 Available commands for collaborators</summary>\n\n` +
+    `Repository collaborators can use these commands in issue comments:\n\n` +
+    `${lines.join("\n")}\n\n` +
+    `</details>`
+  );
+}
+
+function commitShaMarker(commitSha: string): string {
+  if (!FULL_COMMIT_SHA.test(commitSha)) {
+    return "";
+  }
+  return `\n<!-- commit-sha:${commitSha.toLowerCase()} -->`;
+}
+
+async function commitShaForRef(
   repositoryOwner: string,
   repositoryName: string,
-  commitSha: string,
-  requireWorkflows: string[]
-): Promise<WorkflowCheckResult> {
-  const path = `/repos/${encodeURIComponent(repositoryOwner)}/${encodeURIComponent(repositoryName)}/actions/runs?head_sha=${encodeURIComponent(commitSha)}&per_page=100`;
-
-  const data = await githubGet<{
-    total_count: number;
-    workflow_runs: Array<{
-      id: number;
-      name: string;
-      status: string;
-      conclusion: string | null;
-      created_at: string;
-    }>;
-  }>(path, repositoryOwner, repositoryName);
-
-  if (!data) {
-    throw new Error("Failed to fetch workflow runs from GitHub API");
+  ref: string
+): Promise<string | null> {
+  const path = `/repos/${encodeURIComponent(repositoryOwner)}/${encodeURIComponent(repositoryName)}/commits/${encodeURIComponent(ref)}`;
+  const commit = await githubGet<{ sha?: string }>(path, repositoryOwner, repositoryName);
+  if (typeof commit?.sha === "string" && commit.sha.length > 0) {
+    return commit.sha;
   }
+  return null;
+}
 
-  const notStarted: string[] = [];
-  const inProgressNames: string[] = [];
-  const failedNames: string[] = [];
-  let successCount = 0;
-
-  for (const workflowName of requireWorkflows) {
-    // Multiple runs can exist for the same workflow name (original + re-runs).
-    // Only the most recent run matters.
-    const runs = data.workflow_runs
-      .filter((r) => r.name === workflowName)
-      .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-
-    if (runs.length === 0) {
-      notStarted.push(workflowName);
-      continue;
-    }
-
-    const latest = runs[0];
-
-    if (latest.status !== "completed") {
-      inProgressNames.push(workflowName);
-    } else if (latest.conclusion === "success" || latest.conclusion === "skipped") {
-      successCount += 1;
-    } else {
-      // failure, cancelled, timed_out, etc.
-      failedNames.push(workflowName);
-    }
+/**
+ * GitHub release payloads set `target_commitish` to a branch name (often "main"),
+ * not a commit SHA. Workflow-run lookup uses `head_sha`, which only matches a
+ * real SHA — so tagging a release from a branch never sees completed checks.
+ * Resolve the tag (the same ref Actions used as `github.sha`) to a commit.
+ */
+export async function resolveReleaseCommitSha(input: {
+  repositoryOwner: string;
+  repositoryName: string;
+  tagName: string;
+  targetCommitish: string;
+}): Promise<string> {
+  const fromTag = await commitShaForRef(input.repositoryOwner, input.repositoryName, input.tagName);
+  if (fromTag) {
+    return fromTag;
   }
-
-  console.log(
-    `[GitHub Workflows] Required runs for ${commitSha.slice(0, 7)}: ` +
-    `${successCount} success, ${failedNames.length} failed, ${inProgressNames.length} in progress, ${notStarted.length} not started` +
-    ` [required: ${requireWorkflows.join(", ")}]`
+  if (FULL_COMMIT_SHA.test(input.targetCommitish)) {
+    return input.targetCommitish;
+  }
+  const fromTarget = await commitShaForRef(
+    input.repositoryOwner,
+    input.repositoryName,
+    input.targetCommitish
   );
-
-  if (notStarted.length > 0) {
-    const allPending = [...notStarted, ...inProgressNames];
-    console.log(`[GitHub Workflows] Not yet started: ${notStarted.join(", ")}`);
-    return {
-      status: "pending",
-      totalRuns: data.total_count,
-      inProgress: allPending.length,
-      inProgressNames: allPending
-    };
+  if (fromTarget) {
+    return fromTarget;
   }
-
-  if (failedNames.length > 0) {
-    return { status: "failed", totalRuns: requireWorkflows.length, failedNames };
-  }
-
-  if (inProgressNames.length > 0) {
-    return {
-      status: "pending",
-      totalRuns: requireWorkflows.length,
-      inProgress: inProgressNames.length,
-      inProgressNames
-    };
-  }
-
-  return { status: "complete", totalRuns: requireWorkflows.length, successful: successCount, failed: 0 };
+  throw new Error(
+    `Unable to resolve commit SHA for release tag ${input.tagName} (target_commitish=${input.targetCommitish})`
+  );
 }
 
 /** @deprecated Use checkWorkflowsOnce instead. Kept for any direct callers. */
@@ -873,22 +1016,20 @@ export async function createDeploymentErrorIssue(input: {
   const path = `/repos/${encodeURIComponent(input.repositoryOwner)}/${encodeURIComponent(input.repositoryName)}/issues`;
 
   const title = `[Deployment Bot] ${input.environment} deployment failed`;
-  const hints = `<details>\n<summary>💡 Available commands for collaborators</summary>\n\n` +
-    `Repository collaborators can use these commands in issue comments:\n\n` +
-    `- \`/redeploy\` - Redeploy the latest commit on the default branch\n` +
-    `- \`/redeploy-dev\` - Redeploy to dev environment only\n` +
-    `- \`/redeploy-stage\` - Redeploy to stage environment only\n` +
-    `- \`/redeploy-prod\` - Redeploy to prod environment only\n\n` +
-    `</details>`;
-  
+  const hints = deploymentErrorCommandHints(input.errorMessage, input.environment);
+  const shownSha = FULL_COMMIT_SHA.test(input.commitSha)
+    ? input.commitSha.toLowerCase()
+    : input.commitSha.slice(0, 7);
+
   const body = `## Deployment Failed\n\n` +
     `**Environment:** ${input.environment}\n` +
-    `**Commit:** ${input.commitSha.slice(0, 7)}\n` +
+    `**Commit:** \`${shownSha}\`\n` +
     `**Deployment ID:** ${input.deploymentId}\n` +
     (input.logUrl ? `**Logs:** ${input.logUrl}\n` : '') +
     `\n### Error\n\n\`\`\`\n${input.errorMessage}\n\`\`\`\n\n` +
     `${hints}\n\n` +
-    `---\n*This issue was automatically created by the deployment bot.*`;
+    `---\n*This issue was automatically created by the deployment bot.*` +
+    commitShaMarker(input.commitSha);
 
   const data = await githubPost<GithubIssueCreateResponse>(
     path,
@@ -915,6 +1056,7 @@ export async function createDeploymentErrorIssue(input: {
 export async function addDeploymentErrorComment(input: {
   repositoryOwner: string;
   repositoryName: string;
+  environment: string;
   issueNumber: number;
   commitSha: string;
   errorMessage: string;
@@ -922,18 +1064,18 @@ export async function addDeploymentErrorComment(input: {
   logUrl?: string;
 }): Promise<void> {
   const path = `/repos/${encodeURIComponent(input.repositoryOwner)}/${encodeURIComponent(input.repositoryName)}/issues/${input.issueNumber}/comments`;
+  const hints = deploymentErrorCommandHints(input.errorMessage, input.environment);
+  const shownSha = FULL_COMMIT_SHA.test(input.commitSha)
+    ? input.commitSha.toLowerCase()
+    : input.commitSha.slice(0, 7);
 
-  const hints = `<details>\n<summary>💡 Available commands</summary>\n\n` +
-    `- \`/redeploy\` - Redeploy latest commit\n` +
-    `- \`/redeploy-dev\`, \`/redeploy-stage\`, \`/redeploy-prod\` - Redeploy to specific environment\n\n` +
-    `</details>`;
-  
   const body = `## Another Deployment Failed\n\n` +
-    `**Commit:** ${input.commitSha.slice(0, 7)}\n` +
+    `**Commit:** \`${shownSha}\`\n` +
     `**Deployment ID:** ${input.deploymentId}\n` +
     (input.logUrl ? `**Logs:** ${input.logUrl}\n` : '') +
     `\n### Error\n\n\`\`\`\n${input.errorMessage}\n\`\`\`\n\n` +
-    `${hints}`;
+    `${hints}` +
+    commitShaMarker(input.commitSha);
 
   await githubPost(
     path,
@@ -942,7 +1084,47 @@ export async function addDeploymentErrorComment(input: {
     input.repositoryName
   );
 
+  await stampIssueCommitSha({
+    repositoryOwner: input.repositoryOwner,
+    repositoryName: input.repositoryName,
+    issueNumber: input.issueNumber,
+    commitSha: input.commitSha
+  });
+
   console.log(`[GitHub Issues] Added comment to deployment error issue #${input.issueNumber}`);
+}
+
+/** Keep the hidden commit marker on the issue body so the admin command deploys the latest failure. */
+async function stampIssueCommitSha(input: {
+  repositoryOwner: string;
+  repositoryName: string;
+  issueNumber: number;
+  commitSha: string;
+}): Promise<void> {
+  const marker = commitShaMarker(input.commitSha).trim();
+  if (!marker) {
+    return;
+  }
+
+  const path = `/repos/${encodeURIComponent(input.repositoryOwner)}/${encodeURIComponent(input.repositoryName)}/issues/${input.issueNumber}`;
+  const issue = await githubGet<{ body?: string | null }>(
+    path,
+    input.repositoryOwner,
+    input.repositoryName
+  );
+  if (!issue) {
+    return;
+  }
+
+  const body = issue.body ?? "";
+  const next = /<!-- commit-sha:[0-9a-f]{40} -->/i.test(body)
+    ? body.replace(/<!-- commit-sha:[0-9a-f]{40} -->/i, marker)
+    : `${body}\n${marker}`;
+  if (next === body) {
+    return;
+  }
+
+  await githubPatch(path, { body: next }, input.repositoryOwner, input.repositoryName);
 }
 
 /**
@@ -971,6 +1153,7 @@ export async function reportDeploymentError(input: {
       await addDeploymentErrorComment({
         repositoryOwner: input.repositoryOwner,
         repositoryName: input.repositoryName,
+        environment: input.environment,
         issueNumber: existingIssue,
         commitSha: input.commitSha,
         errorMessage: input.errorMessage,
