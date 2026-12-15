@@ -8,3 +8,13 @@ package-lock.json
 yarn.lock
 .devcontainer/ssh/
 .vscode/
+
+# IDE skill/rule symlinks from .ai-agent-skills/install.sh.
+# This repo is downloaded as a GitHub Action archive. The runner follows
+# symlinks, and these targets are not in the archive, so a tracked link
+# stops the job before action.yml runs. Reinstall locally with install.sh.
+.cursor/skills/
+.cursor/rules/
+.claude/skills/
+.github/skills/
+.agents/skills/

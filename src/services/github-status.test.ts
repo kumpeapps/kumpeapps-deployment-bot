@@ -6,7 +6,12 @@ import {
   createGithubDeployment,
   githubApiHealthStats,
   githubApiPrometheusMetrics,
+  checkWorkflowsOnce,
+  commitShaFromIssueBody,
+  deploymentErrorCommandHints,
+  isConfiguredBotAdmin,
   updateGithubDeploymentStatus,
+  resolveReleaseCommitSha,
   updateCommitStatus,
   waitForWorkflowsToComplete
 } from "./github-status.js";
@@ -483,5 +488,256 @@ describe("githubApiHealthStats / githubApiPrometheusMetrics", () => {
     assert.match(metrics, /github_api_circuit_open_flag 1/);
     assert.match(metrics, /github_api_alert_final_failures_1hour_high_flag 1/);
     assert.match(metrics, /github_api_alert_requires_attention_flag 1/);
+  });
+});
+
+const COMMIT = "b65919422f936b51b7c00f67c81bbccbf220d8dc";
+
+function workflowRun(input: {
+  id: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  headSha: string;
+  event: string;
+  createdAt: string;
+}) {
+  return {
+    id: input.id,
+    name: input.name,
+    status: input.status,
+    conclusion: input.conclusion,
+    head_sha: input.headSha,
+    event: input.event,
+    created_at: input.createdAt
+  };
+}
+
+describe("checkWorkflowsOnce", () => {
+  it("counts a finished push run the head_sha search missed", async () => {
+    appConfig.GITHUB_WORKFLOW_CHECK_ENABLED = true;
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("head_sha=")) {
+        return makeJsonResponse(200, { total_count: 0, workflow_runs: [] });
+      }
+      if (url.includes("/actions/runs")) {
+        return makeJsonResponse(200, {
+          total_count: 1,
+          workflow_runs: [
+            workflowRun({
+              id: 10,
+              name: "Publish Containers to GHCR",
+              status: "completed",
+              conclusion: "success",
+              headSha: COMMIT,
+              event: "push",
+              createdAt: "2026-12-14T18:00:00Z"
+            })
+          ]
+        });
+      }
+      return makeJsonResponse(200, { total_count: 0, check_runs: [] });
+    }) as typeof fetch;
+
+    const result = await checkWorkflowsOnce({
+      repositoryOwner: "KumpeHome",
+      repositoryName: "home-logs",
+      commitSha: COMMIT,
+      requireWorkflows: ["Publish Containers to GHCR"]
+    });
+
+    assert.equal(result.status, "complete");
+  });
+
+  it("counts a finished release run the head_sha search missed", async () => {
+    appConfig.GITHUB_WORKFLOW_CHECK_ENABLED = true;
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("head_sha=")) {
+        return makeJsonResponse(200, { total_count: 0, workflow_runs: [] });
+      }
+      if (url.includes("/actions/runs")) {
+        return makeJsonResponse(200, {
+          total_count: 1,
+          workflow_runs: [
+            workflowRun({
+              id: 11,
+              name: "Publish Containers to GHCR",
+              status: "completed",
+              conclusion: "success",
+              headSha: COMMIT,
+              event: "release",
+              createdAt: "2026-12-14T18:05:00Z"
+            })
+          ]
+        });
+      }
+      return makeJsonResponse(200, { total_count: 0, check_runs: [] });
+    }) as typeof fetch;
+
+    const result = await checkWorkflowsOnce({
+      repositoryOwner: "KumpeHome",
+      repositoryName: "home-logs",
+      commitSha: COMMIT,
+      requireWorkflows: ["Publish Containers to GHCR"]
+    });
+
+    assert.equal(result.status, "complete");
+  });
+
+  it("does not let a newer pull_request failure hide a successful push on main", async () => {
+    appConfig.GITHUB_WORKFLOW_CHECK_ENABLED = true;
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/actions/runs")) {
+        return makeJsonResponse(200, {
+          total_count: 2,
+          workflow_runs: [
+            workflowRun({
+              id: 1,
+              name: "CI",
+              status: "completed",
+              conclusion: "success",
+              headSha: COMMIT,
+              event: "push",
+              createdAt: "2026-12-14T18:00:00Z"
+            }),
+            workflowRun({
+              id: 2,
+              name: "CI",
+              status: "completed",
+              conclusion: "failure",
+              headSha: COMMIT,
+              event: "pull_request",
+              createdAt: "2026-12-14T18:10:00Z"
+            })
+          ]
+        });
+      }
+      return makeJsonResponse(200, {
+        total_count: 1,
+        check_runs: [{ id: 9, name: "CodeQL", status: "queued", conclusion: null }]
+      });
+    }) as typeof fetch;
+
+    const result = await checkWorkflowsOnce({
+      repositoryOwner: "KumpeHome",
+      repositoryName: "home-logs",
+      commitSha: COMMIT
+    });
+
+    assert.equal(result.status, "complete");
+  });
+
+  it("stays pending while the push run is still in progress", async () => {
+    appConfig.GITHUB_WORKFLOW_CHECK_ENABLED = true;
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/actions/runs")) {
+        return makeJsonResponse(200, {
+          total_count: 1,
+          workflow_runs: [
+            workflowRun({
+              id: 3,
+              name: "CI",
+              status: "in_progress",
+              conclusion: null,
+              headSha: COMMIT,
+              event: "push",
+              createdAt: "2026-12-14T18:00:00Z"
+            })
+          ]
+        });
+      }
+      return makeJsonResponse(200, { total_count: 0, check_runs: [] });
+    }) as typeof fetch;
+
+    const result = await checkWorkflowsOnce({
+      repositoryOwner: "KumpeHome",
+      repositoryName: "home-logs",
+      commitSha: COMMIT,
+      requireWorkflows: ["CI"]
+    });
+
+    assert.equal(result.status, "pending");
+    if (result.status === "pending") {
+      assert.deepEqual(result.inProgressNames, ["CI"]);
+    }
+  });
+});
+
+describe("workflow timeout override", () => {
+  it("reads the commit recorded on a deployment failure issue", () => {
+    const sha = commitShaFromIssueBody(
+      "Deploy failed\n<!-- commit-sha:b65919422f936b51b7c00f67c81bbccbf220d8dc -->"
+    );
+    assert.equal(sha, "b65919422f936b51b7c00f67c81bbccbf220d8dc");
+    assert.equal(commitShaFromIssueBody("no marker"), null);
+  });
+
+  it("offers the admin skip command only for a workflow wait timeout", () => {
+    const timeout = deploymentErrorCommandHints(
+      "Workflow check timed out after 150 minutes. Still waiting for: CI",
+      "prod"
+    );
+    assert.match(timeout, /\/bot redeploy-skip-workflows prod/);
+
+    const other = deploymentErrorCommandHints("Missing repository secret values", "prod");
+    assert.equal(other.includes("redeploy-skip-workflows"), false);
+  });
+
+  it("recognizes only the configured bot admin", () => {
+    assert.equal(isConfiguredBotAdmin("JustinKumpe", "justinkumpe"), true);
+    assert.equal(isConfiguredBotAdmin("someone-else", "justinkumpe"), false);
+    assert.equal(isConfiguredBotAdmin("justinkumpe", "  "), false);
+  });
+});
+
+describe("resolveReleaseCommitSha", () => {
+  it("resolves the release tag to a commit SHA instead of using a branch target_commitish", async () => {
+    const calls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.includes("/commits/1.0.5")) {
+        return makeJsonResponse(200, { sha: "b65919422f936b51b7c00f67c81bbccbf220d8dc" });
+      }
+      return makeJsonResponse(404, { message: "Not Found" });
+    }) as typeof fetch;
+
+    const sha = await resolveReleaseCommitSha({
+      repositoryOwner: "KumpeHome",
+      repositoryName: "home-logs",
+      tagName: "1.0.5",
+      targetCommitish: "main"
+    });
+
+    assert.equal(sha, "b65919422f936b51b7c00f67c81bbccbf220d8dc");
+    assert.equal(
+      calls.some((url) => url.includes("/commits/1.0.5")),
+      true
+    );
+    assert.equal(
+      calls.some((url) => url.endsWith("/commits/main") || url.includes("head_sha=main")),
+      false
+    );
+  });
+
+  it("uses target_commitish when it is already a full commit SHA and the tag cannot be resolved", async () => {
+    globalThis.fetch = (async () => makeJsonResponse(404, { message: "Not Found" })) as typeof fetch;
+
+    const sha = await resolveReleaseCommitSha({
+      repositoryOwner: "KumpeHome",
+      repositoryName: "home-logs",
+      tagName: "missing-tag",
+      targetCommitish: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    });
+
+    assert.equal(sha, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
   });
 });
