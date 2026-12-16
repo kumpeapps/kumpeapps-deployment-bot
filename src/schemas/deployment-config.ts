@@ -11,18 +11,18 @@ const RegistryAuthSchema = z.object({
 export const DeployRulesSchema = z.object({
   environment: DeployEnvironmentSchema,
   branches: z.object({
-    include: z.array(z.string().min(1)).default([]),
-    exclude: z.array(z.string().min(1)).default([])
+    include: z.array(z.string().min(1)).max(50).default([]),
+    exclude: z.array(z.string().min(1)).max(50).default([])
   }).default({ include: [], exclude: [] }).optional(),
-  labels: z.array(z.string().min(1)).optional(), // When PR receives one of these labels, deploy and remove from other PRs
+  labels: z.array(z.string().min(1)).max(50).optional(), // When PR receives one of these labels, deploy and remove from other PRs
   release: z.object({
-    types: z.array(z.enum(["published", "created", "released", "edited"])).default(["published"]),
+    types: z.array(z.enum(["published", "created", "released", "edited"])).max(8).default(["published"]),
     exclude_prerelease: z.boolean().default(false)
   }).optional()
 });
 
 const WorkflowChecksSchema = z.object({
-  require: z.array(z.string().min(1)).optional() // Wait only for these workflow names; absent/empty = wait for all
+  require: z.array(z.string().min(1)).max(50).optional() // Wait only for these workflow names; absent/empty = wait for all
 });
 
 export const DeploymentConfigSchema = z.object({
@@ -30,14 +30,14 @@ export const DeploymentConfigSchema = z.object({
   assigned_username: z.string().min(1).max(255),
   vm_hostname: z.string().min(1).max(255),
   plan_name: z.string().min(1).max(255).optional(),
-  domains: z.array(z.string().min(1).max(255)).min(1),
+  domains: z.array(z.string().min(1).max(255)).max(50).min(1),
   docker_compose: z.string().min(1),
   env_mappings: z.record(z.string().min(1), z.string().min(1)),
-  registry_auth: z.array(RegistryAuthSchema).optional(),
-  deploy_rules: z.array(DeployRulesSchema).min(1),
+  registry_auth: z.array(RegistryAuthSchema).max(20).optional(),
+  deploy_rules: z.array(DeployRulesSchema).max(20).min(1),
   ssh_port: z.number().int().positive().optional(), // Optional SSH port override for VM
   caddy_ssh_port: z.number().int().positive().optional(), // Optional SSH port override for Caddy server
-  authorized_admins: z.array(z.string().min(1)).optional(), // Optional list of admin usernames or smart groups (e.g., "github.repo.collaborators")
+  authorized_admins: z.array(z.string().min(1)).max(100).optional(), // Optional list of admin usernames or smart groups (e.g., "github.repo.collaborators")
   workflow_checks: WorkflowChecksSchema.optional(), // Control which workflows gate deployment
   post_deploy_hook: z.string().min(1).optional() // Shell command run on the VM after a successful docker compose up -d
 });

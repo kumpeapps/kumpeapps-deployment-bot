@@ -9,10 +9,10 @@ import {
 } from "../schemas/deployment-config.js";
 
 const ValidateBodySchema = z.object({
-  config: z.union([z.string().min(1), z.record(z.unknown())]),
+  config: z.union([z.string().min(1), z.record(z.string(), z.unknown())]),
   expectedUsername: z.string().min(1).max(255).optional(),
-  approvedDomains: z.array(z.string().min(1).max(255)).default([]),
-  authorizedPlans: z.array(z.string().min(1).max(255)).default([]),
+  approvedDomains: z.array(z.string().min(1).max(255)).max(200).default([]),
+  authorizedPlans: z.array(z.string().min(1).max(255)).max(100).default([]),
   maxDomains: z.number().int().nonnegative(),
   maxVms: z.number().int().nonnegative(),
   currentVmCount: z.number().int().nonnegative().default(0)

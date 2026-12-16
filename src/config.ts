@@ -47,6 +47,7 @@ const EnvSchema = z.object({
   GITHUB_OAUTH_CLIENT_SECRET: z.string().default(""),
   GITHUB_API_POST_MAX_RETRIES: z.coerce.number().int().nonnegative().max(5).default(2),
   GITHUB_API_POST_RETRY_BASE_DELAY_MS: z.coerce.number().int().positive().default(300),
+  GITHUB_API_GET_TIMEOUT_MS: z.coerce.number().int().positive().default(15000),
   GITHUB_API_CIRCUIT_BREAKER_FAILURE_THRESHOLD: z.coerce.number().int().positive().default(5),
   GITHUB_API_CIRCUIT_BREAKER_COOLDOWN_MS: z.coerce.number().int().positive().default(60000),
   GITHUB_API_ALERT_FINAL_FAILURES_1H_HIGH: z.coerce.number().int().nonnegative().default(10),

@@ -11,7 +11,7 @@ const RegisterSchema = z.object({
 const ApproveSchema = z.object({
   maxDomains: z.number().int().nonnegative(),
   maxVms: z.number().int().nonnegative(),
-  approvedDomains: z.array(z.string().min(1).max(255)).default([])
+  approvedDomains: z.array(z.string().min(1).max(255)).max(200).default([])
 });
 
 const UserParamsSchema = z.object({ githubUsername: z.string().min(1).max(255) });
@@ -19,7 +19,7 @@ const UserParamsSchema = z.object({ githubUsername: z.string().min(1).max(255) }
 const UpdatePolicySchema = z.object({
   maxDomains: z.number().int().nonnegative().optional(),
   maxVms: z.number().int().nonnegative().optional(),
-  approvedDomains: z.array(z.string().min(1).max(255)).optional()
+  approvedDomains: z.array(z.string().min(1).max(255)).max(200).optional()
 });
 
 const UsersListQuerySchema = z.object({
@@ -394,7 +394,7 @@ export async function registerUserRoutes(
       status: z.enum(["pending", "approved", "suspended"]).optional(),
       maxDomains: z.number().int().nonnegative().optional(),
       maxVms: z.number().int().nonnegative().optional(),
-      approvedDomains: z.array(z.string().min(1).max(255)).optional()
+      approvedDomains: z.array(z.string().min(1).max(255)).max(200).optional()
     });
 
     const paramsParsed = UserParamsSchema.safeParse(request.params);

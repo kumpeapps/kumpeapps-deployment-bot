@@ -2,6 +2,7 @@ import type { FastifyBaseLogger } from "fastify";
 import { appConfig } from "../config.js";
 import { prisma } from "../db.js";
 import { executeDeployment, type ExecuteDeploymentInput, VmApprovalPendingError, WorkflowsPendingError } from "./deployment-runner.js";
+import { resolveDeploymentCommitSha } from "./github-status.js";
 
 type DeploymentJobPayload = Omit<ExecuteDeploymentInput, "dryRunOnlyGuard">;
 
@@ -180,6 +181,21 @@ async function runClaimedJob(job: ClaimedJob): Promise<void> {
     });
 
   try {
+    // Pin a branch or tag to one commit before checks and content fetches.
+    // Re-resolving on a later retry would accept workflows for a different revision.
+    const pinnedSha = await resolveDeploymentCommitSha({
+      repositoryOwner: payload.repositoryOwner,
+      repositoryName: payload.repositoryName,
+      commitSha: payload.commitSha
+    });
+    if (pinnedSha !== payload.commitSha) {
+      payload.commitSha = pinnedSha;
+      await prisma.deploymentJob.update({
+        where: { id: job.id },
+        data: { payloadJson: payload }
+      });
+    }
+
     const result = await executeWithTimeout();
 
     console.log(`[Deployment Queue] Job ${job.id} completed successfully, deployment ID: ${result.deploymentId}`);
