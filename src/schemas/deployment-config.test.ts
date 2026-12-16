@@ -132,6 +132,24 @@ describe("DeploymentConfigSchema", () => {
     assert.ok(!DeploymentConfigSchema.safeParse(raw).success);
   });
 
+  it("rejects an oversized domains list with one size error", () => {
+    const raw = {
+      deployment_type: "docker",
+      assigned_username: "alice",
+      vm_hostname: "vm.example.com",
+      domains: Array.from({ length: 200 }, () => 1),
+      docker_compose: "version: '3'",
+      env_mappings: {},
+      deploy_rules: [{ environment: "dev", branches: { include: ["main"], exclude: [] } }]
+    };
+    const result = DeploymentConfigSchema.safeParse(raw);
+    assert.equal(result.success, false);
+    if (!result.success) {
+      assert.equal(result.error.issues.length, 1);
+      assert.equal(result.error.issues[0]?.code, "too_big");
+    }
+  });
+
   it("rejects empty domains array", () => {
     const raw = {
       deployment_type: "docker",

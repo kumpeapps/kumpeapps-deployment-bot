@@ -17,7 +17,7 @@ const ExecuteDeploymentBodySchema = z.object({
   triggeredBy: z.string().min(1).max(255).optional(),
   caddyHost: z.string().min(1).max(255),
   configPath: z.string().min(1).max(500),
-  config: z.union([z.string().min(1), z.record(z.unknown())]),
+  config: z.union([z.string().min(1), z.record(z.string(), z.unknown())]),
   dryRun: z.boolean().default(true),
   timeoutMs: z.coerce.number().int().positive().max(2 * 60 * 60 * 1000).optional()
 });

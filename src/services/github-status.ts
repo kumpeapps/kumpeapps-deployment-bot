@@ -572,7 +572,8 @@ async function githubGet<T>(path: string, repositoryOwner: string, repositoryNam
       githubApiPostsTotal += 1;
       const response = await fetch(`https://api.github.com${path}`, {
         method: "GET",
-        headers: await authHeaders(repositoryOwner, repositoryName)
+        headers: await authHeaders(repositoryOwner, repositoryName),
+        signal: AbortSignal.timeout(appConfig.GITHUB_API_GET_TIMEOUT_MS)
       });
 
       if (response.ok) {
@@ -756,9 +757,34 @@ async function loadWorkflowRunsForCommit(input: {
   return merged;
 }
 
+const FULL_COMMIT_SHA = /^[0-9a-f]{40}$/i;
+
+/**
+ * Release payloads often carry `target_commitish` as a branch name ("main").
+ * Workflow runs and file fetches must use one pinned commit. A branch that
+ * cannot be resolved is a failure, not a workflow that has not started.
+ */
+export async function resolveDeploymentCommitSha(input: {
+  repositoryOwner: string;
+  repositoryName: string;
+  commitSha: string;
+}): Promise<string> {
+  if (FULL_COMMIT_SHA.test(input.commitSha)) {
+    return input.commitSha.toLowerCase();
+  }
+  const resolved = await commitShaForRef(input.repositoryOwner, input.repositoryName, input.commitSha);
+  if (!resolved || !FULL_COMMIT_SHA.test(resolved)) {
+    throw new Error(`Unable to resolve commit SHA for ref ${input.commitSha}`);
+  }
+  return resolved.toLowerCase();
+}
+
 /**
  * Performs a **single** check of the GitHub Actions workflow status for a commit.
  * Returns a result object — callers decide whether to retry later.
+ *
+ * A branch name or tag is resolved to a commit SHA before runs are matched.
+ * Release workflow runs use that SHA as `head_sha`, not the branch name.
  *
  * @param requireWorkflows - When provided, only runs whose **workflow name**
  *   (the `name:` field in the YAML) appear in this list are considered.
@@ -775,11 +801,16 @@ export async function checkWorkflowsOnce(input: {
     return { status: "disabled" };
   }
 
+  const commitSha = await resolveDeploymentCommitSha({
+    repositoryOwner: input.repositoryOwner,
+    repositoryName: input.repositoryName,
+    commitSha: input.commitSha
+  });
   const requireWorkflows = (input.requireWorkflows ?? []).filter((name) => name.length > 0);
   const runs = await loadWorkflowRunsForCommit({
     repositoryOwner: input.repositoryOwner,
     repositoryName: input.repositoryName,
-    commitSha: input.commitSha,
+    commitSha,
     requireWorkflows
   });
 
@@ -788,10 +819,10 @@ export async function checkWorkflowsOnce(input: {
   }
 
   if (requireWorkflows.length > 0 || runs.length > 0) {
-    return judgeWorkflowRuns(runs, requireWorkflows, input.commitSha);
+    return judgeWorkflowRuns(runs, requireWorkflows, commitSha);
   }
 
-  const path = `/repos/${encodeURIComponent(input.repositoryOwner)}/${encodeURIComponent(input.repositoryName)}/commits/${input.commitSha}/check-runs`;
+  const path = `/repos/${encodeURIComponent(input.repositoryOwner)}/${encodeURIComponent(input.repositoryName)}/commits/${encodeURIComponent(commitSha)}/check-runs`;
 
   const data = await githubGet<{
     total_count: number;
@@ -822,7 +853,7 @@ export async function checkWorkflowsOnce(input: {
   );
 
   console.log(
-    `[GitHub Workflows] Status for ${input.commitSha.slice(0, 7)}: ` +
+    `[GitHub Workflows] Status for ${commitSha.slice(0, 7)}: ` +
     `${completed.length}/${totalRuns} complete ` +
     `(${successful.length} success, ${failed.length} failed, ${inProgress.length} in progress)`
   );
@@ -842,8 +873,6 @@ export async function checkWorkflowsOnce(input: {
 
   return { status: "complete", totalRuns, successful: successful.length, failed: 0 };
 }
-
-const FULL_COMMIT_SHA = /^[0-9a-f]{40}$/i;
 
 export function commitShaFromIssueBody(body: string | null | undefined): string | null {
   if (!body) {

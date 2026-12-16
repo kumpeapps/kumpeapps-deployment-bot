@@ -8,6 +8,7 @@ import {
   githubApiPrometheusMetrics,
   checkWorkflowsOnce,
   commitShaFromIssueBody,
+  resolveDeploymentCommitSha,
   deploymentErrorCommandHints,
   isConfiguredBotAdmin,
   updateGithubDeploymentStatus,
@@ -40,6 +41,7 @@ afterEach(() => {
   appConfig.GITHUB_API_CIRCUIT_BREAKER_FAILURE_THRESHOLD = 5;
   appConfig.GITHUB_API_CIRCUIT_BREAKER_COOLDOWN_MS = 50;
   appConfig.GITHUB_API_ALERT_FINAL_FAILURES_1H_HIGH = 3;
+  appConfig.GITHUB_API_GET_TIMEOUT_MS = 15_000;
   __resetGithubApiCircuitBreakerForTests();
 });
 
@@ -401,7 +403,7 @@ describe("waitForWorkflowsToComplete", () => {
     const result = await waitForWorkflowsToComplete({
       repositoryOwner: "kumpeapps",
       repositoryName: "repo",
-      commitSha: "abc123"
+      commitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     });
 
     assert.equal(result.totalRuns, 0);
@@ -436,7 +438,7 @@ describe("waitForWorkflowsToComplete", () => {
     const result = await waitForWorkflowsToComplete({
       repositoryOwner: "kumpeapps",
       repositoryName: "repo",
-      commitSha: "def456"
+      commitSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     });
 
     assert.equal(result.totalRuns, 1);
@@ -549,6 +551,87 @@ describe("checkWorkflowsOnce", () => {
     });
 
     assert.equal(result.status, "complete");
+  });
+
+  it("counts a finished release run when the deploy ref is still the branch name", async () => {
+    appConfig.GITHUB_WORKFLOW_CHECK_ENABLED = true;
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/commits/main")) {
+        return makeJsonResponse(200, { sha: COMMIT });
+      }
+      if (url.includes("head_sha=main")) {
+        return makeJsonResponse(200, { total_count: 0, workflow_runs: [] });
+      }
+      if (url.includes("/actions/runs")) {
+        return makeJsonResponse(200, {
+          total_count: 1,
+          workflow_runs: [
+            workflowRun({
+              id: 12,
+              name: "publish",
+              status: "completed",
+              conclusion: "success",
+              headSha: COMMIT,
+              event: "release",
+              createdAt: "2026-12-15T02:03:12Z"
+            })
+          ]
+        });
+      }
+      return makeJsonResponse(200, { total_count: 0, check_runs: [] });
+    }) as typeof fetch;
+
+    const result = await checkWorkflowsOnce({
+      repositoryOwner: "KumpeHome",
+      repositoryName: "mercury-allowance-viewer",
+      commitSha: "main",
+      requireWorkflows: ["publish"]
+    });
+
+    assert.equal(result.status, "complete");
+  });
+
+  it("fails when a branch ref cannot be resolved", async () => {
+    appConfig.GITHUB_WORKFLOW_CHECK_ENABLED = true;
+
+    globalThis.fetch = (async () => makeJsonResponse(404, { message: "Not Found" })) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        checkWorkflowsOnce({
+          repositoryOwner: "KumpeHome",
+          repositoryName: "mercury-allowance-viewer",
+          commitSha: "main",
+          requireWorkflows: ["publish"]
+        }),
+      /Unable to resolve commit SHA for ref main/
+    );
+  });
+
+  it("aborts a stalled branch lookup", async () => {
+    appConfig.GITHUB_WORKFLOW_CHECK_ENABLED = true;
+    appConfig.GITHUB_API_GET_TIMEOUT_MS = 30;
+
+    globalThis.fetch = ((_: RequestInfo | URL, init?: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("hung")), 5_000);
+        init?.signal?.addEventListener("abort", () => {
+          clearTimeout(timer);
+          reject(new DOMException("The operation was aborted", "AbortError"));
+        });
+      })) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        resolveDeploymentCommitSha({
+          repositoryOwner: "KumpeHome",
+          repositoryName: "mercury-allowance-viewer",
+          commitSha: "main"
+        }),
+      /Unable to resolve commit SHA for ref main/
+    );
   });
 
   it("counts a finished release run the head_sha search missed", async () => {

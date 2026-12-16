@@ -191,7 +191,7 @@ export async function registerRepositorySecretRoutes(
           name: z.string().min(1).max(255),
           value: z.string().min(1)
         })
-      )
+      ).max(500)
     });
 
     const bodyParsed = SyncBodySchema.safeParse(request.body);
